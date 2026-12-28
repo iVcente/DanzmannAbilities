@@ -75,6 +75,19 @@ const FPrimaryAssetType UDanzmannGameplayBundle::PrimaryAssetType(TEXT("Gameplay
 		ReplicatedLooseGameplayTagsGranted.AppendTags(ReplicatedLooseGameplayTags);
 	}
 
+	bool FDanzmannGameplayBundle_GrantedHandles::HoldsAttributeSet(const UAttributeSet* AttributeSet) const
+	{
+		return AttributeSetsGranted.ContainsByPredicate([AttributeSet](const TObjectPtr<UAttributeSet>& AttributeSetGranted)
+		{
+			return AttributeSetGranted == AttributeSet;
+		});
+	}
+
+	bool FDanzmannGameplayBundle_GrantedHandles::HoldsGameplayEffect(const FActiveGameplayEffectHandle& Handle) const
+	{
+		return GameplayEffectHandles.Contains(Handle);
+	}
+
 	void FDanzmannGameplayBundle_GrantedHandles::TakeAwayFromAbilitySystem()
 	{
 		if (!AbilitySystemComponent.IsValid())
@@ -108,6 +121,16 @@ const FPrimaryAssetType UDanzmannGameplayBundle::PrimaryAssetType(TEXT("Gameplay
 			UAbilitySystemBlueprintLibrary::RemoveLooseGameplayTags(DanzmannAbilitySystemComponent->GetOwner(), ReplicatedLooseGameplayTagsGranted, true);
 		}
 
+		// Clearing an active Gameplay Ability ends it as if it had finished, so cancel all of them first
+		for (const FGameplayAbilitySpecHandle& Handle : GameplayAbilitySpecHandles)
+		{
+			const FGameplayAbilitySpec* GameplayAbilitySpec = DanzmannAbilitySystemComponent->FindAbilitySpecFromHandle(Handle);
+			if (GameplayAbilitySpec != nullptr && GameplayAbilitySpec->IsActive())
+			{
+				DanzmannAbilitySystemComponent->CancelAbilityHandle(Handle);
+			}
+		}
+
 		// Take away Gameplay Abilities from the Ability System Component
 		for (const FGameplayAbilitySpecHandle& Handle : GameplayAbilitySpecHandles)
 		{
@@ -120,16 +143,29 @@ const FPrimaryAssetType UDanzmannGameplayBundle::PrimaryAssetType(TEXT("Gameplay
 		// Take away Gameplay Effects from the Ability System Component
 		for (const FActiveGameplayEffectHandle& Handle : GameplayEffectHandles)
 		{
-			if (Handle.IsValid())
+			if (!Handle.IsValid())
+			{
+				continue;
+			}
+
+			// Grants of a stacking Gameplay Effect share one handle, so only give back the stack of this grant
+			if (!DanzmannAbilitySystemComponent->IsGameplayEffectHeldByGrant(Handle))
 			{
 				DanzmannAbilitySystemComponent->RemoveActiveGameplayEffect(Handle);
 			}
+			else if (DanzmannAbilitySystemComponent->GetCurrentStackCount(Handle) > 1)
+			{
+				DanzmannAbilitySystemComponent->RemoveActiveGameplayEffect(Handle, 1);
+			}
 		}
 
-		// Take away Attribute Sets from the Ability System Component
+		// Take away Attribute Sets from the Ability System Component, except those that another grant still needs
 		for (UAttributeSet* AttributeSet : AttributeSetsGranted)
 		{
-			DanzmannAbilitySystemComponent->RemoveSpawnedAttribute(AttributeSet);
+			if (!DanzmannAbilitySystemComponent->IsAttributeSetHeldByGrant(AttributeSet))
+			{
+				DanzmannAbilitySystemComponent->RemoveSpawnedAttribute(AttributeSet);
+			}
 		}
 
 		GameplayAbilitiesInputGameplayTags.Reset();
@@ -140,7 +176,7 @@ const FPrimaryAssetType UDanzmannGameplayBundle::PrimaryAssetType(TEXT("Gameplay
 
 #pragma endregion GrantedHandles
 
-void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySystemComponent* AbilitySystemComponent, FDanzmannGameplayBundle_GrantedHandles* Out_GrantedHandles) const
+void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySystemComponent* AbilitySystemComponent, FDanzmannGameplayBundle_GrantedHandles* Out_GrantedHandles, UObject* SourceObject) const
 {
 	checkf(IsValid(AbilitySystemComponent), TEXT("[%hs] Invalid Danzmann Ability System Component."), __FUNCTION__);
 		
@@ -155,13 +191,19 @@ void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySyst
 	{
 		Out_GrantedHandles->AbilitySystemComponent = AbilitySystemComponent;
 	}
-		
+
+	const bool bHasSource = IsValid(SourceObject);
+	if (bHasSource && (bOverrideGroup || bOverrideLevel))
+	{
+		UE_LOG(LogDanzmannAbilities, Warning, TEXT("[%hs] Skipping the Group and Level overrides of \"%s\", because revoking the grant of \"%s\" could not restore them."), __FUNCTION__, *GetNameSafe(this), *GetNameSafe(SourceObject));
+	}
+
 	/*
 	 * Group.
 	 */
-		
+
 	// Look for overriden Group name
-	if (bOverrideGroup)
+	if (bOverrideGroup && !bHasSource)
 	{
 		AbilitySystemComponent->Group = Group;
 	}
@@ -170,7 +212,7 @@ void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySyst
 	 * Level.
 	 */
 		
-	if (bOverrideLevel)
+	if (bOverrideLevel && !bHasSource)
 	{
 		AbilitySystemComponent->Level = Level;
 	}
@@ -179,6 +221,7 @@ void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySyst
 	 * Attribute Sets.
 	 */
 	 
+	TArray<UAttributeSet*> NewAttributeSets;
 	for (int32 Index = 0; Index < AttributeSets.Num(); Index++)
 	{
 		const UClass* AttributeSetToGrant = AttributeSets[Index];
@@ -190,19 +233,41 @@ void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySyst
 			continue;
 		}
 	
-		// Create the Attribute Set and grant it
-		UAttributeSet* AttributeSet = NewObject<UAttributeSet>(AbilitySystemComponent->GetOwner(), AttributeSetToGrant);
-		AbilitySystemComponent->AddAttributeSetSubobject(AttributeSet);
-	
+		// Only the first Attribute Set of a class is ever read or written, so a second one would hold no values when the
+		// first is revoked. Share the one in use instead
+		UAttributeSet* AttributeSet = nullptr;
+		for (UAttributeSet* SpawnedAttributeSet : AbilitySystemComponent->GetSpawnedAttributes())
+		{
+			if (IsValid(SpawnedAttributeSet) && SpawnedAttributeSet->GetClass() == AttributeSetToGrant)
+			{
+				AttributeSet = SpawnedAttributeSet;
+				break;
+			}
+		}
+
+		// An Attribute Set that no grant holds was added by other code, and must outlive this grant
+		bool bIsHeldByGrants = true;
+		if (IsValid(AttributeSet))
+		{
+			bIsHeldByGrants = AbilitySystemComponent->IsAttributeSetHeldByGrant(AttributeSet);
+		}
+		else
+		{
+			// Create the Attribute Set and grant it
+			AttributeSet = NewObject<UAttributeSet>(AbilitySystemComponent->GetOwner(), AttributeSetToGrant);
+			AbilitySystemComponent->AddAttributeSetSubobject(AttributeSet);
+			NewAttributeSets.Add(AttributeSet);
+		}
+
 		// Store the handle
-		if (Out_GrantedHandles != nullptr)
+		if (Out_GrantedHandles != nullptr && bIsHeldByGrants)
 		{
 			Out_GrantedHandles->StoreAttributeSet(AttributeSet);
 		}
 	}
 		
-	// Update Attributes values through Attribute Set Initter
-	AbilitySystemComponent->UpdateAttributesValues();
+	// Only the new Attribute Sets get their defaults, so a grant during play doesn't reset values such as current Health
+	AbilitySystemComponent->InitializeAttributeSets(NewAttributeSets);
 		
 	// Update Attributes with overriden values
 	if (bOverrideAttributesValues)
@@ -213,7 +278,18 @@ void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySyst
 			{
 				continue;
 			}
-	
+
+			// Equipping a weapon again must not refill an Attribute that is in use, such as damaged Health
+			const UAttributeSet* AttributeSet = AbilitySystemComponent->GetAttributeSet(Attribute.Key.GetAttributeSetClass());
+			const bool bIsNewAttributeSet = NewAttributeSets.ContainsByPredicate([AttributeSet](const UAttributeSet* NewAttributeSet)
+			{
+				return NewAttributeSet == AttributeSet;
+			});
+			if (bHasSource && !bIsNewAttributeSet)
+			{
+				continue;
+			}
+
 			AbilitySystemComponent->SetNumericAttributeBase(Attribute.Key, Attribute.Value);
 		}
 	}
@@ -235,7 +311,13 @@ void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySyst
 	 	
 	 	// Get the Gameplay Effect's CDO and grant the Gameplay Effect
 	 	const UDanzmannGameplayEffect* GameplayEffect = GameplayEffectToGrant.GameplayEffectClass->GetDefaultObject<UDanzmannGameplayEffect>();
-	 	const FActiveGameplayEffectHandle GameplayEffectHandle = AbilitySystemComponent->ApplyGameplayEffectToSelf(GameplayEffect, GameplayEffectToGrant.Level, AbilitySystemComponent->MakeEffectContext());
+	 	FGameplayEffectContextHandle GameplayEffectContext = AbilitySystemComponent->MakeEffectContext();
+	 	if (bHasSource)
+	 	{
+	 		GameplayEffectContext.AddSourceObject(SourceObject);
+	 	}
+
+	 	const FActiveGameplayEffectHandle GameplayEffectHandle = AbilitySystemComponent->ApplyGameplayEffectToSelf(GameplayEffect, GameplayEffectToGrant.Level, GameplayEffectContext);
 	 	
 	 	// Store the handle
 	 	if (Out_GrantedHandles != nullptr)
@@ -261,7 +343,7 @@ void UDanzmannGameplayBundle::GrantToAbilitySystemComponent(UDanzmannAbilitySyst
 		
 		// Get the Gameplay Ability's CDO and build its spec
 	 	UDanzmannGameplayAbility* GameplayAbilityCdo = GameplayAbilityToGrant.GameplayAbilityClass->GetDefaultObject<UDanzmannGameplayAbility>();
-	 	FGameplayAbilitySpec GameplayAbilitySpec = FGameplayAbilitySpec(GameplayAbilityCdo, GameplayAbilityToGrant.Level);
+	 	FGameplayAbilitySpec GameplayAbilitySpec = FGameplayAbilitySpec(GameplayAbilityCdo, GameplayAbilityToGrant.Level, INDEX_NONE, SourceObject);
 
 	 	// If present, add Input Gameplay Tag to Gameplay Ability Spec so Danzmann Ability System Component can bind inputs later on
 	 	if (GameplayAbilityToGrant.bEnableInputBinding && GameplayAbilityToGrant.InputGameplayTag.IsValid())

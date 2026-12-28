@@ -65,7 +65,7 @@ void UDanzmannAttributeSet_Health::OnRep_Health(const FGameplayAttributeData& Ol
 
 void UDanzmannAttributeSet_Health::OnRep_MaxHealth(const FGameplayAttributeData& OldMaxHealth)
 {
-	GAMEPLAYATTRIBUTE_REPNOTIFY(ThisClass, Health, OldMaxHealth);
+	GAMEPLAYATTRIBUTE_REPNOTIFY(ThisClass, MaxHealth, OldMaxHealth);
 }
 
 void UDanzmannAttributeSet_Health::ApplyDamageMetaAttribute(const FGameplayEffectModCallbackData& Data)

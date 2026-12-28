@@ -112,28 +112,30 @@
 				}
 
 				/**
-				 * Check if there's data for given Attribute Set.
+				 * Check if there's data for given Attribute Set at a given Level.
 				 * @param AttributeSet Attribute Set class to check.
-				 * @return Whether there's data for Attribute Class.
+				 * @param Level Level to check, starting at 1.
+				 * @return Whether there's data for Attribute Class at Level.
 				 */
-				bool ContainsAttributeSetData(const UAttributeSet* AttributeSet) const
+				bool ContainsAttributeSetData(const UAttributeSet* AttributeSet, const int32 Level) const
 				{
-					return Levels.IsValidIndex(0) && Levels[0].AttributeSets.Contains(AttributeSet->GetClass());
+					return ContainsLevelData(Level - 1) && Levels[Level - 1].AttributeSets.Contains(AttributeSet->GetClass());
 				}
 
 				/**
 				 * Get the value of given Attribute at a given Level.
 				 * @param AttributeSet Attribute Set that the Attribute is part of.
 				 * @param Attribute Attribute to try to get value.
-				 * @param Level Level of given Attribute.
+				 * @param Level Level of given Attribute, starting at 1.
 				 * @param Value Value for given Attribute.
 				 * @return Whether a value for Attribute was successfully obtained or not.
 				 */
 				bool GetAttributeValue(const UAttributeSet* AttributeSet, const FGameplayAttribute& Attribute, const int32 Level, float& Value) const
 				{
 					Value = -1.0f;
-					
-					if (ContainsLevelData(Level) && ContainsAttributeSetData(AttributeSet))
+
+					// Rows can have different numbers of Levels, so an Attribute Set may have no data at a Level the Group has
+					if (ContainsAttributeSetData(AttributeSet, Level))
 					{
 						const TPair<FProperty*, float>* AttributeKeyValue = Levels[Level - 1].AttributeSets.Find(AttributeSet->GetClass())->Attributes.FindByPredicate(
 							[Attribute]

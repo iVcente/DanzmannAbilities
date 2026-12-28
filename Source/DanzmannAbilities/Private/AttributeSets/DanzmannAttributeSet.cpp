@@ -180,6 +180,12 @@
 			 */
 			TArray<FGameplayAttribute> Attributes;
 			AttributeSet->GetAttributesFromSetClass(AttributeSet->GetClass(), Attributes);
+
+			// A value is limited by its maximum, so the new maximum has to come first
+			Attributes.StableSort([](const FGameplayAttribute& Left, const FGameplayAttribute& Right)
+			{
+				return Left.GetName().StartsWith(TEXT("Max")) && !Right.GetName().StartsWith(TEXT("Max"));
+			});
 			
 			UE_LOG(LogDanzmannAbilities, Verbose, TEXT("Attribute Set Initter | Init | Initializing data for Attribute Set \"%s\"..."), *AttributeSet->GetClass()->GetName());
 			
@@ -231,22 +237,15 @@
 
 		const UAttributeSet* AttributeSet = AbilitySystemComponent->GetAttributeSet(InAttribute.GetAttributeSetClass());
 			
-		if (bCustomGroupValid)
+		if (float CustomAttributeValue = 0.0f; bCustomGroupValid && CustomGroup->GetAttributeValue(AttributeSet, InAttribute, Level, CustomAttributeValue))
 		{
-			if (float AttributeValue = 0.0f; CustomGroup->GetAttributeValue(AttributeSet, InAttribute, Level, AttributeValue))
-			{
-				AbilitySystemComponent->SetNumericAttributeBase(InAttribute, AttributeValue);
-				UE_LOG(LogDanzmannAbilities, Verbose, TEXT("Attribute Set Initter | Apply Attribute Default | Initialized Attribute \"%s\" at Level %d with value %.2f from \"%s\" Group."), *InAttribute.GetName(), Level, AttributeValue, *GroupName.ToString());
-			}
+			AbilitySystemComponent->SetNumericAttributeBase(InAttribute, CustomAttributeValue);
+			UE_LOG(LogDanzmannAbilities, Verbose, TEXT("Attribute Set Initter | Apply Attribute Default | Initialized Attribute \"%s\" at Level %d with value %.2f from \"%s\" Group."), *InAttribute.GetName(), Level, CustomAttributeValue, *GroupName.ToString());
 		}
-		else if (bDefaultGroupValid)
+		else if (float DefaultAttributeValue = 0.0f; bDefaultGroupValid && DefaultGroup->GetAttributeValue(AttributeSet, InAttribute, Level, DefaultAttributeValue))
 		{
-			if (float AttributeValue = 0.0f; DefaultGroup->GetAttributeValue(AttributeSet, InAttribute, Level, AttributeValue))
-			{
-				AbilitySystemComponent->SetNumericAttributeBase(InAttribute, AttributeValue);
-				UE_LOG(LogDanzmannAbilities, Verbose, TEXT("Attribute Set Initter | Apply Attribute Default | Initialized Attribute \"%s\" at Level %d with value %.2f from \"Default\" Group."), *InAttribute.GetName(), Level, AttributeValue);
-				return;
-			}
+			AbilitySystemComponent->SetNumericAttributeBase(InAttribute, DefaultAttributeValue);
+			UE_LOG(LogDanzmannAbilities, Verbose, TEXT("Attribute Set Initter | Apply Attribute Default | Initialized Attribute \"%s\" at Level %d with value %.2f from \"Default\" Group."), *InAttribute.GetName(), Level, DefaultAttributeValue);
 		}
 		else
 		{

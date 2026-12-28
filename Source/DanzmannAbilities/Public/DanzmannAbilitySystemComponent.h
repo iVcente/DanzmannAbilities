@@ -51,12 +51,15 @@ class DANZMANNABILITIES_API UDanzmannAbilitySystemComponent : public UAbilitySys
 			 * @note Usually, you'd set the possessed Pawn as both the Owner and Avatar,
 			 * or even the Player State as the Owner so persistence is kept across multiple
 			 * possessed Pawns.
+			 * @note Safe to repeat. Call it again after possession changes to refresh the
+			 * Player Controller in the actor info. Listeners are only notified the first time.
 			 */
 			UFUNCTION(BlueprintCallable)
 			virtual void Initialize(AActor* Owner, AActor* Avatar);
 		
 			/**
-			 * Whether the Component has been already initialized.
+			 * Whether the Component has been already initialized on the server. This says that actor info is set.
+			 * It doesn't say that Gameplay Bundles are granted, or that their Attribute Sets have replicated.
 			 * @return Danzmann Ability System Component initialization state.
 			 */
 			UFUNCTION(BlueprintPure)
@@ -146,26 +149,112 @@ class DANZMANNABILITIES_API UDanzmannAbilitySystemComponent : public UAbilitySys
 			 * Grant a Gameplay Bundle to this Ability System Component and
 			 * store its granted handles.
 			 * @param GameplayBundleToGrant Gameplay Bundle to grant.
+			 * @note Server only. A Gameplay Bundle that is already granted this way is ignored. Grants from
+			 * GrantGameplayBundleFromSource() are separate and don't count.
 			 */
 			void GrantGameplayBundle(const UDanzmannGameplayBundle* GameplayBundleToGrant);
 
 			/**
+			 * Grant a Gameplay Bundle on behalf of a source, such as a weapon. Every call is a grant of its own, even when
+			 * the Gameplay Bundle or the source repeats.
+			 * @param GameplayBundleToGrant Gameplay Bundle to grant.
+			 * @param SourceObject Object that becomes the source of the granted Gameplay Abilities and Gameplay Effects.
+			 * @return ID for RevokeGameplayBundleGrant(), or INDEX_NONE if nothing was granted. IDs are never reused.
+			 * @note Server only.
+			 */
+			[[nodiscard]] int32 GrantGameplayBundleFromSource(const UDanzmannGameplayBundle* GameplayBundleToGrant, UObject* SourceObject);
+
+			/**
 			 * Remove a Gameplay Bundle and its granted handles.
 			 * @param GameplayBundleAssetId Primary Asset Id of the Gameplay Bundle asset to revoke.
+			 * @note Grants from GrantGameplayBundleFromSource() stay. Revoke those by their ID.
 			 */
 			void RevokeGameplayBundle(const FPrimaryAssetId& GameplayBundleAssetId);
+
+			/**
+			 * Revoke exactly one grant. Cancel its active Gameplay Abilities, and leave whatever other grants still hold.
+			 * @param GrantId ID from GrantGameplayBundleFromSource().
+			 * @return Whether the grant existed and was revoked.
+			 */
+			bool RevokeGameplayBundleGrant(int32 GrantId);
 
 			/**
 			 * Revoke all Gameplay Bundles and their granted handles.
 			 */
 			void RevokeAllGrantedGameplayBundles();
 
-		private:
 			/**
-			 * Granted handles by Gameplay Bundles, keyed by FPrimaryAssetId so the identifier
+			 * Get the Gameplay Abilities of one grant. Their specs can still be pending while Gameplay Abilities are being
+			 * iterated, so find a spec before relying on it.
+			 * @param GrantId ID from GrantGameplayBundleFromSource().
+			 * @return Gameplay Ability Spec handles, or an empty array if the grant doesn't exist.
+			 */
+			[[nodiscard]] TArray<FGameplayAbilitySpecHandle> GetGrantedAbilitySpecHandles(int32 GrantId) const;
+
+			/**
+			 * Get the delegate broadcast when Gameplay Ability Specs may have changed on this machine. It is raised after a
+			 * spec was given, including a delayed one, and after replication updated this Component.
+			 * @return Delegate to subscribe to.
+			 * @note It can be raised without a change, and while Gameplay Abilities are being iterated.
+			 */
+			FSimpleMulticastDelegate& OnAbilitySpecsChanged()
+			{
+				return OnAbilitySpecsChangedDelegate;
+			}
+
+		protected:
+			/**
+			 * Notify about the new Gameplay Ability Spec.
+			 * @see more info in AbilitySystemComponent.h.
+			 */
+			virtual void OnGiveAbility(FGameplayAbilitySpec& AbilitySpec) override;
+
+		private:
+			friend struct FDanzmannGameplayBundle_GrantedHandles;
+
+			/**
+			 * Grant a Gameplay Bundle and record it under a new ID.
+			 * @param GameplayBundleToGrant Gameplay Bundle to grant.
+			 * @param SourceObject Object the grant belongs to, or nullptr.
+			 * @return ID of the grant.
+			 */
+			int32 AddGameplayBundleGrant(const UDanzmannGameplayBundle* GameplayBundleToGrant, UObject* SourceObject);
+
+			/**
+			 * Check whether any recorded grant holds an Attribute Set.
+			 * @param AttributeSet Attribute Set to look for.
+			 * @return Whether a grant holds it.
+			 */
+			bool IsAttributeSetHeldByGrant(const UAttributeSet* AttributeSet) const;
+
+			/**
+			 * Check whether any recorded grant holds a Gameplay Effect.
+			 * @param Handle Handle to look for.
+			 * @return Whether a grant holds it.
+			 */
+			bool IsGameplayEffectHeldByGrant(const FActiveGameplayEffectHandle& Handle) const;
+
+			/**
+			 * Granted handles of every grant, keyed by grant ID.
+			 */
+			UPROPERTY(Transient)
+			TMap<int32, FDanzmannGameplayBundle_GrantedHandles> GameplayBundleGrants;
+
+			/**
+			 * Grant IDs of the Gameplay Bundles granted without a source, keyed by FPrimaryAssetId so the identifier
 			 * vocabulary matches Experiences and PawnData.
 			 */
-			TMap<FPrimaryAssetId, FDanzmannGameplayBundle_GrantedHandles> GameplayBundlesGrantedHandles;
+			TMap<FPrimaryAssetId, int32> GameplayBundleGrantIds;
+
+			/**
+			 * ID of the latest grant.
+			 */
+			int32 LastGameplayBundleGrantId = 0;
+
+			/**
+			 * Delegate to notify that Gameplay Ability Specs may have changed.
+			 */
+			FSimpleMulticastDelegate OnAbilitySpecsChangedDelegate;
 
 	#pragma endregion GameplayBundle
 		
@@ -180,8 +269,49 @@ class DANZMANNABILITIES_API UDanzmannAbilitySystemComponent : public UAbilitySys
 			 */
 			UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly)
 			void UpdateAttributesValues();
-		
+
+			/**
+			 * Set the initial Attributes values of newly added Attribute Sets using Attribute Set Initter, and leave every
+			 * other Attribute as it is.
+			 * @param AttributeSets Attribute Sets that were just added to this Ability System Component.
+			 * @note An Attribute that another Attribute Set already provides keeps its value.
+			 * @note Should be called only on the server.
+			 */
+			void InitializeAttributeSets(const TArray<UAttributeSet*>& AttributeSets);
+
+			/**
+			 * Get the delegate broadcast when Attribute Sets are added or removed on this machine. Attribute Sets can
+			 * arrive on a client before or after IsInitialized() turns true, so wait for this before reading an
+			 * Attribute whose set may be missing.
+			 * @return Delegate to subscribe to.
+			 */
+			FSimpleMulticastDelegate& OnAttributeSetsChanged()
+			{
+				return OnAttributeSetsChangedDelegate;
+			}
+
+			/**
+			 * Notify about Attribute Sets and Gameplay Ability Specs that were replicated.
+			 * @see more info in Object.h.
+			 */
+			virtual void PostRepNotifies() override;
+
 		private:
+			/**
+			 * Broadcast OnAttributeSetsChangedDelegate if the Attribute Sets differ from the last broadcast.
+			 */
+			void NotifyAttributeSetsChanged();
+
+			/**
+			 * Delegate to notify that Attribute Sets were added or removed.
+			 */
+			FSimpleMulticastDelegate OnAttributeSetsChangedDelegate;
+
+			/**
+			 * Attribute Sets present at the last broadcast. A replicated entry is null until its object arrives.
+			 */
+			TArray<TWeakObjectPtr<const UAttributeSet>> LastNotifiedAttributeSets;
+
 			/**
 			 * Whether Attributes values have already been updated once.
 			 */ 

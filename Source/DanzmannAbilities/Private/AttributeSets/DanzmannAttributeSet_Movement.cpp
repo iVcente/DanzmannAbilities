@@ -45,5 +45,5 @@ void UDanzmannAttributeSet_Movement::OnRep_Stamina(const FGameplayAttributeData&
 
 void UDanzmannAttributeSet_Movement::OnRep_MaxStamina(const FGameplayAttributeData& OldMaxStamina)
 {
-	GAMEPLAYATTRIBUTE_REPNOTIFY(ThisClass, Stamina, OldMaxStamina);
+	GAMEPLAYATTRIBUTE_REPNOTIFY(ThisClass, MaxStamina, OldMaxStamina);
 }

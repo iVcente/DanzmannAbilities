@@ -174,11 +174,37 @@ struct FGameplayAbilitySpecHandle;
 			void StoreReplicatedLooseGameplayTags(const FGameplayTagContainer& ReplicatedLooseGameplayTags);
 
 			/**
+			 * Check whether this grant holds an Attribute Set.
+			 * @param AttributeSet Attribute Set to look for.
+			 * @return Whether the Attribute Set is part of this grant.
+			 */
+			bool HoldsAttributeSet(const UAttributeSet* AttributeSet) const;
+
+			/**
+			 * Check whether this grant holds a Gameplay Effect.
+			 * @param Handle Handle to look for.
+			 * @return Whether the Gameplay Effect is part of this grant.
+			 */
+			bool HoldsGameplayEffect(const FActiveGameplayEffectHandle& Handle) const;
+
+			/**
+			 * Get the handles to the granted Gameplay Abilities.
+			 * @return Gameplay Ability Spec handles of this grant.
+			 */
+			const TArray<FGameplayAbilitySpecHandle>& GetGameplayAbilitySpecHandles() const
+			{
+				return GameplayAbilitySpecHandles;
+			}
+
+			/**
 			 * Take away all granted handles from the Ability System Component
-			 * they were previously granted to.
+			 * they were previously granted to. Cancel active Gameplay Abilities first, and leave Attribute Sets and
+			 * stacked Gameplay Effects that another grant still holds.
+			 * @note Remove this grant from the Ability System Component's records first, or it counts as its own other
+			 * holder.
 			 */
 			void TakeAwayFromAbilitySystem();
-			
+
 			/**
 			 * Reference to which Ability System Component was granted
 			 * with this Gameplay Bundle.
@@ -252,10 +278,15 @@ class DANZMANNABILITIES_API UDanzmannGameplayBundle : public UPrimaryDataAsset
 		/**
 		 * Grant the Gameplay Bundle to a given Ability System Component.
 		 * The returned handles can be used later to take away anything that was granted.
+		 * An Attribute Set class that is already present is shared instead of added twice, so its values stay.
 		 * @param AbilitySystemComponent Ability System Component to grant Gameplay Bundle.
 		 * @param Out_GrantedHandles Granted handles that can be used later to take away what was granted.
+		 * @param SourceObject Object the grant belongs to, such as a weapon, or nullptr. It becomes the source of the
+		 * Gameplay Abilities and Gameplay Effects.
+		 * @note A grant with a source has to be reversible. It skips the Group and Level overrides, and only overrides
+		 * Attributes of the Attribute Sets it adds.
 		 */
-		void GrantToAbilitySystemComponent(UDanzmannAbilitySystemComponent* AbilitySystemComponent, FDanzmannGameplayBundle_GrantedHandles* Out_GrantedHandles) const;
+		void GrantToAbilitySystemComponent(UDanzmannAbilitySystemComponent* AbilitySystemComponent, FDanzmannGameplayBundle_GrantedHandles* Out_GrantedHandles, UObject* SourceObject = nullptr) const;
 
 		/**
 		 * Attribute Sets to grant when this Gameplay Bundle is granted.

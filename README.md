@@ -2,7 +2,9 @@
 
 A Gameplay Ability System (GAS) layer built around **Gameplay Bundles** -- Data Assets that package everything an Actor needs (Gameplay Abilities, Gameplay Effects, Attribute Sets, replicated loose Gameplay Tags, Attribute overrides) and grant them to an Ability System Component in one call. The plugin expands the engine ASC, wires Gameplay Ability inputs through `DanzmannInput`, and replaces the engine's Attribute-defaults mechanism with a Group/Level-aware Attribute Set Initter driven by Curve Tables.
 
-Designed so a Pawn variant is configured entirely in data: a `UDanzmannPawnData` (from [`DanzmannExperiences`](https://github.com/iVcente/DanzmannExperiences)) lists the Gameplay Bundles to grant, and the ASC owns the granted handles so a runtime swap revokes cleanly.
+Designed so a Pawn variant is configured entirely in data: a `UDanzmannPawnDefinition` (from [`DanzmannExperiences`](https://github.com/iVcente/DanzmannExperiences)) lists the Gameplay Bundles to grant, and the ASC owns the granted handles so teardown revokes cleanly.
+
+Install the plugin and [DanzmannInput](https://github.com/iVcente/DanzmannInput) under the project's `Plugins` directory. The descriptor also enables Unreal's GameplayAbilities plugin.
 
 > Set the project's `AbilitySystemGlobalsClassName` variable in `Config/DefaultGame.ini` so the custom Attribute Set Initter and helpers are used:
 > ```ini
@@ -16,11 +18,14 @@ Designed so a Pawn variant is configured entirely in data: a `UDanzmannPawnData`
 ### Ability System Component
 
 - `UDanzmannAbilitySystemComponent` (`UAbilitySystemComponent`, implements `IDanzmannInputBinderInterface`): the expanded ASC. Granted via Gameplay Bundles, input-bound via `DanzmannInput`, and Group/Level aware for Attribute initialization.
-  - `Initialize(Owner, Avatar)`: call on both server and client. Wraps `InitAbilityActorInfo()` and flips a replicated `bInitialized` flag. Usually the Pawn is both Owner and Avatar, or the Player State is the Owner (so GAS state persists across possessed Pawns) and the Pawn is the Avatar;
-  - `OnInitialization(Delegate)` (C++) / `WaitAbilitySystemComponentInitialization()` (Blueprint async node): fires immediately if already initialized, otherwise on the `bInitialized` OnRep. Use it to defer any work that needs a live ASC -- granting bundles, reading Attributes;
+  - `Initialize(Owner, Avatar)`: call on both server and client. Wraps `InitAbilityActorInfo()` and flips a replicated `bInitialized` flag on the server. Calling it again with the same Actors only refreshes the actor info, so call it on every possession change. `UDanzmannPawnInitializationComponent` (from `DanzmannExperiences`) does all of this for a Pawn that is both Owner and Avatar;
+  - `OnInitialization(Delegate)` (C++) / `WaitAbilitySystemComponentInitialization()` (Blueprint async node): fires immediately if already initialized, otherwise on the `bInitialized` OnRep. It only says that the server has set its actor info. Attribute Sets and Gameplay Abilities can arrive later on a client;
+  - `OnAttributeSetsChanged()`: broadcasts when Attribute Sets are added or removed, including by replication. Use it before reading an Attribute whose set may not have arrived;
   - `BindInputActions(EIC, Profile)`: the `IDanzmannInputBinderInterface` hook. Iterates the profile's `GameplayAbilityInputActions` and binds each Tag's pressed (`Triggered`) and released (`Completed`) events, routing them through `AbilitySpecInputPressed()`/`AbilitySpecInputReleased()` into GAS. Every listed Tag is bound regardless of whether the matching Gameplay Ability has been granted yet;
-  - `GrantGameplayBundle()`/`RevokeGameplayBundle(PrimaryAssetId)` / `RevokeAllGrantedGameplayBundles()`: grant/revoke bundles. Granted handles are tracked in a `TMap` keyed by `FPrimaryAssetId` so the identifier vocabulary matches Experiences and Pawn Data;
-  - `SetLevel(NewLevel, bUpdateAttributes)` / `GetLevel()`, `GetGroup()`, `UpdateAttributesValues()`: Group + Level feed the Attribute Set Initter. Changing Level can re-run Attribute initialization against the Curve Tables. Server-authoritative.
+  - `GrantGameplayBundle()`/`RevokeGameplayBundle(PrimaryAssetId)` / `RevokeAllGrantedGameplayBundles()`: grant/revoke bundles. Only the server grants, and a bundle that is already granted is ignored with a warning. These grants are named by `FPrimaryAssetId` so the identifier vocabulary matches Experiences and Pawn Data. A grant sets the initial values of the Attribute Sets it adds and leaves every other Attribute as it is. A bundle that only changes Group or Level refreshes nothing, so call `SetLevel()` for that;
+  - `GrantGameplayBundleFromSource(Bundle, Source)`/`RevokeGameplayBundleGrant(GrantId)`: one grant per call for things that come and go, such as weapons. Grants can overlap, even with the same bundle, and are revoked in any order by their ID. The source becomes the `SourceObject` of the granted abilities. A revoke cancels active abilities first. Such a grant never changes Group or Level, and only overrides Attributes of the Attribute Sets it adds, so equipping again doesn't refill Health;
+  - `GetGrantedAbilitySpecHandles(GrantId)`: gets the Ability Specs associated with a source grant. `OnAbilitySpecsChanged()` broadcasts when an ability is given or replication updates may have changed the specs;
+  - `SetLevel(NewLevel, bUpdateAttributes)` / `GetLevel()`, `GetGroup()`, `UpdateAttributesValues()`: Group and Level feed the Attribute Set Initter. Change Level on the server. With attribute updates enabled, the initter applies eligible Curve Table values, writing maximum attributes before the current values they cap.
 
 ### Gameplay Bundles
 
@@ -29,9 +34,9 @@ Designed so a Pawn variant is configured entirely in data: a `UDanzmannPawnData`
   - `GameplayEffects`: `FDanzmannGameplayBundle_GameplayEffect` entries (class + level), applied on grant;
   - `GameplayAbilities`: `FDanzmannGameplayBundle_GameplayAbility` entries (class, level, optional `InputGameplayTag` binding, `bActivateImmediately`);
   - `ReplicatedLooseGameplayTags`: a Tag container granted as replicated loose Tags;
-  - Optional overrides (`bOverride*` toggles): `OverridenAttributesValues` (per-Attribute base values that win over the Curve Tables), `Group`, and `Level`/
+  - Optional overrides (`bOverride*` toggles): `OverridenAttributesValues` (per-Attribute base values that win over the Curve Tables), `Group`, and `Level`;
   - `GetPrimaryAssetId()` uses a single static `PrimaryAssetType` (`"GameplayBundle"`), kept explicit so subclasses share one identifier namespace.
-- `FDanzmannGameplayBundle_GrantedHandles`: the receipt for one grant. Stores the granted Attribute Sets, Gameplay Effect handles, Gameplay Ability spec handles, Input Tags, and loose Tags; `TakeAwayFromAbilitySystem()` undoes all of it. The ASC holds one of these per granted bundle.
+- `FDanzmannGameplayBundle_GrantedHandles`: the receipt for one grant. Stores the granted Attribute Sets, Gameplay Effect handles, Gameplay Ability spec handles, Input Tags, and loose Tags. `TakeAwayFromAbilitySystem()` revokes the grant. Grants can share an Attribute Set or an active Gameplay Effect handle. The shared item stays until the last grant that holds it is revoked.
 
 ### Attributes & the Attribute Set Initter
 
@@ -90,7 +95,8 @@ AbilitySystemComponent->OnInitialization(
 );
 
 // In practice you rarely call GrantGameplayBundle() by hand -- list the bundles on a
-// UDanzmannPawnData and UDanzmannPawnDataComponent (DanzmannExperiences) grants/revokes them.
+// UDanzmannPawnDefinition and UDanzmannPawnInitializationComponent (DanzmannExperiences) initializes
+// the ASC and grants/revokes them, which replaces steps 1 and 2.
 
 // 3. Bind Gameplay Ability inputs in data. The ASC implements IDanzmannInputBinderInterface,
 //    so DanzmannInput's apply pipeline calls BindInputActions() automatically on possession --
@@ -109,16 +115,16 @@ Authoring Attribute defaults: add a Curve Table to `Global Attribute Set Default
 ```
 AMyPawn::PossessedBy()                          -> ASC->Initialize(Owner, Avatar)  [server + client]
   └─ bInitialized replicates                     -> OnInitialization() / WaitAbilitySystemComponentInitialization() fires
-UDanzmannPawnDataComponent (DanzmannExperiences) -> ASC->GrantGameplayBundle(Bundle)  [server]
+UDanzmannPawnInitializationComponent              -> ASC->GrantGameplayBundle(Bundle)  [server]
   └─ Bundle->GrantToAbilitySystemComponent()
        ├─ add Attribute Sets                      -> initialized via FDanzmannAttributeSetInitter (Group + Level + Curve Tables)
        ├─ apply Gameplay Effects (class + level)
        ├─ give Gameplay Abilities (+ InputGameplayTag, bActivateImmediately)
        ├─ add replicated loose Gameplay Tags
        └─ apply OverridenAttributesValues (win over Curve Tables)
-            └─ FDanzmannGameplayBundle_GrantedHandles stored on the ASC, keyed by FPrimaryAssetId
+            └─ FDanzmannGameplayBundle_GrantedHandles stored on the ASC, keyed by grant ID
 DanzmannInput apply scan                          -> ASC->BindInputActions() binds GameplayAbilityInputActions (pressed/released -> GAS)
-teardown / PawnData swap                          -> ASC->RevokeGameplayBundle(Id) -> GrantedHandles.TakeAwayFromAbilitySystem()
+teardown                                          -> ASC->RevokeGameplayBundle(Id) -> GrantedHandles.TakeAwayFromAbilitySystem()
 ```
 
 ---

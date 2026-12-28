@@ -39,5 +39,5 @@ void UDanzmannAttributeSet_Mana::OnRep_Mana(const FGameplayAttributeData& OldMan
 
 void UDanzmannAttributeSet_Mana::OnRep_MaxMana(const FGameplayAttributeData& OldMaxMana)
 {
-	GAMEPLAYATTRIBUTE_REPNOTIFY(ThisClass, Mana, OldMaxMana);
+	GAMEPLAYATTRIBUTE_REPNOTIFY(ThisClass, MaxMana, OldMaxMana);
 }

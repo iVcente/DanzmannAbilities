@@ -45,18 +45,30 @@ void UDanzmannAbilitySystemComponent::GetLifetimeReplicatedProps(TArray<FLifetim
 
 	void UDanzmannAbilitySystemComponent::Initialize(AActor* Owner, AActor* Avatar)
 	{
-		InitAbilityActorInfo(Owner, Avatar);
-	
-		// Set Group default name. Get owner class name whether BP (without _C suffix) or C++ class
-		FString ClassName = GetOwner()->GetClass()->GetName();
-		ClassName.RemoveFromEnd(TEXT("_C"));
-		Group = FName(ClassName);
-	
-		if (!IsOwnerActorAuthoritative())
+		if (GetOwnerActor() == Owner && GetAvatarActor() == Avatar)
+		{
+			// Only the Controller can differ here, and a full init would also reset the replicated montage
+			RefreshAbilityActorInfo();
+		}
+		else
+		{
+			InitAbilityActorInfo(Owner, Avatar);
+		}
+
+		// Set Group default name. Get owner class name whether BP (without _C suffix) or C++ class.
+		// A Group that is already set may be an override from a Gameplay Bundle
+		if (Group.IsNone())
+		{
+			FString ClassName = GetOwner()->GetClass()->GetName();
+			ClassName.RemoveFromEnd(TEXT("_C"));
+			Group = FName(ClassName);
+		}
+
+		if (!IsOwnerActorAuthoritative() || bInitialized)
 		{
 			return;
 		}
-		
+
 		const bool OldValue = bInitialized;
 		bInitialized = true;
 		// MARK_PROPERTY_DIRTY_FROM_NAME(ThisClass, bInitialized, this); // Push Model
@@ -201,33 +213,157 @@ void UDanzmannAbilitySystemComponent::GetLifetimeReplicatedProps(TArray<FLifetim
 
 	void UDanzmannAbilitySystemComponent::GrantGameplayBundle(const UDanzmannGameplayBundle* GameplayBundleToGrant)
 	{
-		FDanzmannGameplayBundle_GrantedHandles GrantedHandles;
-		GameplayBundleToGrant->GrantToAbilitySystemComponent(this, &GrantedHandles);
-		GameplayBundlesGrantedHandles.Add(GameplayBundleToGrant->GetPrimaryAssetId(), GrantedHandles);
+		const FPrimaryAssetId GameplayBundleAssetId = GameplayBundleToGrant->GetPrimaryAssetId();
+
+		if (!IsOwnerActorAuthoritative())
+		{
+			UE_LOG(LogDanzmannAbilities, Warning, TEXT("[%hs] Ignoring \"%s\" for \"%s\" on non-authority."), __FUNCTION__, *GameplayBundleAssetId.ToString(), *GetNameSafe(GetOwner()));
+			return;
+		}
+
+		// The asset ID can only name one grant, so a second one could never be revoked
+		if (GameplayBundleGrantIds.Contains(GameplayBundleAssetId))
+		{
+			UE_LOG(LogDanzmannAbilities, Warning, TEXT("[%hs] \"%s\" is already granted to \"%s\"."), __FUNCTION__, *GameplayBundleAssetId.ToString(), *GetNameSafe(GetOwner()));
+			return;
+		}
+
+		GameplayBundleGrantIds.Add(GameplayBundleAssetId, AddGameplayBundleGrant(GameplayBundleToGrant, nullptr));
+	}
+
+	int32 UDanzmannAbilitySystemComponent::GrantGameplayBundleFromSource(const UDanzmannGameplayBundle* GameplayBundleToGrant, UObject* SourceObject)
+	{
+		if (!IsOwnerActorAuthoritative() || !IsValid(GameplayBundleToGrant) || !IsValid(SourceObject))
+		{
+			UE_LOG(LogDanzmannAbilities, Warning, TEXT("[%hs] Ignoring \"%s\" from source \"%s\" for \"%s\". It needs authority, a Gameplay Bundle and a source."), __FUNCTION__, *GetNameSafe(GameplayBundleToGrant), *GetNameSafe(SourceObject), *GetNameSafe(GetOwner()));
+			return INDEX_NONE;
+		}
+
+		return AddGameplayBundleGrant(GameplayBundleToGrant, SourceObject);
 	}
 
 	void UDanzmannAbilitySystemComponent::RevokeGameplayBundle(const FPrimaryAssetId& GameplayBundleAssetId)
 	{
-		if (GameplayBundlesGrantedHandles.Contains(GameplayBundleAssetId))
+		int32 GrantId = INDEX_NONE;
+		if (GameplayBundleGrantIds.RemoveAndCopyValue(GameplayBundleAssetId, GrantId))
 		{
-			GameplayBundlesGrantedHandles.Find(GameplayBundleAssetId)->TakeAwayFromAbilitySystem();
-			GameplayBundlesGrantedHandles.Remove(GameplayBundleAssetId);
+			RevokeGameplayBundleGrant(GrantId);
 		}
+	}
+
+	bool UDanzmannAbilitySystemComponent::RevokeGameplayBundleGrant(const int32 GrantId)
+	{
+		// Cancelled Gameplay Abilities can call back into this Component, so the record has to be gone before the work starts
+		FDanzmannGameplayBundle_GrantedHandles GrantedHandles;
+		if (!GameplayBundleGrants.RemoveAndCopyValue(GrantId, GrantedHandles))
+		{
+			UE_LOG(LogDanzmannAbilities, Warning, TEXT("[%hs] \"%s\" has no grant %d."), __FUNCTION__, *GetNameSafe(GetOwner()), GrantId);
+			return false;
+		}
+
+		GrantedHandles.TakeAwayFromAbilitySystem();
+		UE_LOG(LogDanzmannAbilities, Verbose, TEXT("[%hs] Revoked grant %d from \"%s\" in world \"%s\". %d grants remain."), __FUNCTION__, GrantId, *GetNameSafe(GetOwner()), *GetNameSafe(GetWorld()), GameplayBundleGrants.Num());
+
+		NotifyAttributeSetsChanged();
+		return true;
 	}
 
 	void UDanzmannAbilitySystemComponent::RevokeAllGrantedGameplayBundles()
 	{
-		for (TPair<FPrimaryAssetId, FDanzmannGameplayBundle_GrantedHandles> GrantedHandles : GameplayBundlesGrantedHandles)
+		GameplayBundleGrantIds.Empty();
+
+		TArray<int32> GrantIds;
+		GameplayBundleGrants.GetKeys(GrantIds);
+		for (const int32 GrantId : GrantIds)
 		{
-			GrantedHandles.Value.TakeAwayFromAbilitySystem();
+			// A callback of an earlier revoke may have revoked this one
+			if (GameplayBundleGrants.Contains(GrantId))
+			{
+				RevokeGameplayBundleGrant(GrantId);
+			}
+		}
+	}
+
+	TArray<FGameplayAbilitySpecHandle> UDanzmannAbilitySystemComponent::GetGrantedAbilitySpecHandles(const int32 GrantId) const
+	{
+		const FDanzmannGameplayBundle_GrantedHandles* GrantedHandles = GameplayBundleGrants.Find(GrantId);
+		return GrantedHandles != nullptr ? GrantedHandles->GetGameplayAbilitySpecHandles() : TArray<FGameplayAbilitySpecHandle>();
+	}
+
+	void UDanzmannAbilitySystemComponent::OnGiveAbility(FGameplayAbilitySpec& AbilitySpec)
+	{
+		Super::OnGiveAbility(AbilitySpec);
+
+		OnAbilitySpecsChangedDelegate.Broadcast();
+	}
+
+	int32 UDanzmannAbilitySystemComponent::AddGameplayBundleGrant(const UDanzmannGameplayBundle* GameplayBundleToGrant, UObject* SourceObject)
+	{
+		const int32 GrantId = ++LastGameplayBundleGrantId;
+
+		FDanzmannGameplayBundle_GrantedHandles GrantedHandles;
+		GameplayBundleToGrant->GrantToAbilitySystemComponent(this, &GrantedHandles, SourceObject);
+		GameplayBundleGrants.Add(GrantId, MoveTemp(GrantedHandles));
+		UE_LOG(LogDanzmannAbilities, Verbose, TEXT("[%hs] Granted \"%s\" from source \"%s\" to \"%s\" in world \"%s\" as grant %d."), __FUNCTION__, *GetNameSafe(GameplayBundleToGrant), *GetNameSafe(SourceObject), *GetNameSafe(GetOwner()), *GetNameSafe(GetWorld()), GrantId);
+
+		NotifyAttributeSetsChanged();
+		return GrantId;
+	}
+
+	bool UDanzmannAbilitySystemComponent::IsAttributeSetHeldByGrant(const UAttributeSet* AttributeSet) const
+	{
+		for (const TPair<int32, FDanzmannGameplayBundle_GrantedHandles>& Grant : GameplayBundleGrants)
+		{
+			if (Grant.Value.HoldsAttributeSet(AttributeSet))
+			{
+				return true;
+			}
 		}
 
-		GameplayBundlesGrantedHandles.Empty();
+		return false;
+	}
+
+	bool UDanzmannAbilitySystemComponent::IsGameplayEffectHeldByGrant(const FActiveGameplayEffectHandle& Handle) const
+	{
+		for (const TPair<int32, FDanzmannGameplayBundle_GrantedHandles>& Grant : GameplayBundleGrants)
+		{
+			if (Grant.Value.HoldsGameplayEffect(Handle))
+			{
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 #pragma endregion GameplayBundle
 
 #pragma region Attributes
+
+	void UDanzmannAbilitySystemComponent::PostRepNotifies()
+	{
+		Super::PostRepNotifies();
+
+		NotifyAttributeSetsChanged();
+		OnAbilitySpecsChangedDelegate.Broadcast();
+	}
+
+	void UDanzmannAbilitySystemComponent::NotifyAttributeSetsChanged()
+	{
+		TArray<TWeakObjectPtr<const UAttributeSet>> CurrentAttributeSets;
+		for (const UAttributeSet* AttributeSet : GetSpawnedAttributes())
+		{
+			CurrentAttributeSets.Add(AttributeSet);
+		}
+
+		if (CurrentAttributeSets == LastNotifiedAttributeSets)
+		{
+			return;
+		}
+
+		LastNotifiedAttributeSets = MoveTemp(CurrentAttributeSets);
+		OnAttributeSetsChangedDelegate.Broadcast();
+	}
 
 	void UDanzmannAbilitySystemComponent::UpdateAttributesValues()
 	{
@@ -240,6 +376,39 @@ void UDanzmannAbilitySystemComponent::GetLifetimeReplicatedProps(TArray<FLifetim
 		{
 			UE_LOG(LogDanzmannAbilities, Warning, TEXT("Attribute Set Initter | Update Attributes | No Curve Table set for \"Global Attribute Set Defaults Tables\" in Project Settings. Skipping..."));
 		}
+	}
+
+	void UDanzmannAbilitySystemComponent::InitializeAttributeSets(const TArray<UAttributeSet*>& AttributeSets)
+	{
+		if (AttributeSets.IsEmpty())
+		{
+			return;
+		}
+
+		if (GetDefault<UGameplayAbilitiesDeveloperSettings>()->GlobalAttributeSetDefaultsTableNames.IsEmpty())
+		{
+			UE_LOG(LogDanzmannAbilities, Warning, TEXT("Attribute Set Initter | Initialize Attribute Sets | No Curve Table set for \"Global Attribute Set Defaults Tables\" in Project Settings. Skipping..."));
+			return;
+		}
+
+		const FAttributeSetInitter* AttributeSetInitter = IGameplayAbilitiesModule::Get().GetAbilitySystemGlobals()->GetAttributeSetInitter();
+		for (const UAttributeSet* AttributeSet : AttributeSets)
+		{
+			TArray<FGameplayAttribute> Attributes;
+			UAttributeSet::GetAttributesFromSetClass(AttributeSet->GetClass(), Attributes);
+
+			for (FGameplayAttribute& Attribute : Attributes)
+			{
+				// Values are written to the first Attribute Set that has the Attribute, which can be an older one that is in use
+				const bool bIsProvidedByAttributeSet = GetAttributeSet(Attribute.GetAttributeSetClass()) == AttributeSet;
+				if (bIsProvidedByAttributeSet && AttributeSet->ShouldInitProperty(true, Attribute.GetUProperty()))
+				{
+					AttributeSetInitter->ApplyAttributeDefault(this, Attribute, Group, Level);
+				}
+			}
+		}
+
+		bAttributesValuesAlreadyUpdatedOnce = true;
 	}
 
 #pragma endregion Attributes
