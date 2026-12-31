@@ -5,11 +5,15 @@
 #include "GameplayEffectComponents/AssetTagsGameplayEffectComponent.h"
 #include "GameplayTags/DanzmannGameplayTags_GameplayEffects.h"
 #include "GameplayTags/DanzmannGameplayTags_GameplayParameters.h"
+#include "UObject/EnumProperty.h"
+#include "UObject/UnrealType.h"
 
 UDanzmannGameplayEffect_Cooldown::UDanzmannGameplayEffect_Cooldown()
 {
 	DurationPolicy = EGameplayEffectDurationType::HasDuration;
-	StackingType = EGameplayEffectStackingType::AggregateByTarget;
+	// The engine only exposes its setter to editor code
+	const FEnumProperty* StackingTypeProperty = CastFieldChecked<FEnumProperty>(UGameplayEffect::StaticClass()->FindPropertyByName(FName("StackingType")));
+	StackingTypeProperty->GetUnderlyingProperty()->SetIntPropertyValue(StackingTypeProperty->ContainerPtrToValuePtr<void>(this), static_cast<uint64>(EGameplayEffectStackingType::AggregateByTarget));
 	StackLimitCount = 1;
 }
 

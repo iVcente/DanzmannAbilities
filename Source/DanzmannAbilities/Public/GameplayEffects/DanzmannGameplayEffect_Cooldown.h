@@ -16,6 +16,9 @@ class DANZMANNABILITIES_API UDanzmannGameplayEffect_Cooldown : public UDanzmannG
 	GENERATED_BODY()
 
 	public:
+		/**
+		 * Keep one cooldown stack per target.
+		 */
 		UDanzmannGameplayEffect_Cooldown();
 
 		/**

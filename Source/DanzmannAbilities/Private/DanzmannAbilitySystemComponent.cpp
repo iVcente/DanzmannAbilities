@@ -372,22 +372,12 @@ void UDanzmannAbilitySystemComponent::GetLifetimeReplicatedProps(TArray<FLifetim
 			IGameplayAbilitiesModule::Get().GetAbilitySystemGlobals()->GetAttributeSetInitter()->InitAttributeSetDefaults(this, Group, Level, !bAttributesValuesAlreadyUpdatedOnce);
 			bAttributesValuesAlreadyUpdatedOnce = true;
 		}
-		else
-		{
-			UE_LOG(LogDanzmannAbilities, Warning, TEXT("Attribute Set Initter | Update Attributes | No Curve Table set for \"Global Attribute Set Defaults Tables\" in Project Settings. Skipping..."));
-		}
 	}
 
 	void UDanzmannAbilitySystemComponent::InitializeAttributeSets(const TArray<UAttributeSet*>& AttributeSets)
 	{
-		if (AttributeSets.IsEmpty())
+		if (AttributeSets.IsEmpty() || GetDefault<UGameplayAbilitiesDeveloperSettings>()->GlobalAttributeSetDefaultsTableNames.IsEmpty())
 		{
-			return;
-		}
-
-		if (GetDefault<UGameplayAbilitiesDeveloperSettings>()->GlobalAttributeSetDefaultsTableNames.IsEmpty())
-		{
-			UE_LOG(LogDanzmannAbilities, Warning, TEXT("Attribute Set Initter | Initialize Attribute Sets | No Curve Table set for \"Global Attribute Set Defaults Tables\" in Project Settings. Skipping..."));
 			return;
 		}
 
